@@ -1,0 +1,6 @@
+{
+  "name": "PlayX",
+  "description": "Mobile-first HD video and music player with smart gesture controls, Picture-in-Picture floating mode, real audio equalizer, video-to-audio converter, SRT subtitles, network streaming, and PIN-protected private vault.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
