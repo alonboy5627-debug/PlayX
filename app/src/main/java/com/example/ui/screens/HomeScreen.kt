@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -53,6 +54,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -134,6 +136,13 @@ fun HomeScreen(
     var activeFolder by remember { mutableStateOf<String?>(null) }
     var activePlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
     var showCreatePlaylist by remember { mutableStateOf(false) }
+
+    if (activeFolder != null || activePlaylist != null) {
+        BackHandler {
+            activeFolder = null
+            activePlaylist = null
+        }
+    }
 
     val sortedVideos = remember(videos, sortOption) {
         when (sortOption) {
@@ -377,16 +386,21 @@ fun HomeScreen(
                         )
                         items(sorts) { (opt, label) ->
                             val sel = sortOption == opt
-                            Text(
-                                text = label,
-                                color = if (sel) ElectricCyan else TextMuted,
-                                style = MaterialTheme.typography.labelMedium,
+                            Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(50))
                                     .background(if (sel) ElectricCyan.copy(alpha = 0.14f) else ObsidianCard)
                                     .clickable { onSortChange(opt) }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (sel) ElectricCyan else TextMuted,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
                         }
                     }
                 }

@@ -1,8 +1,11 @@
 package com.example.player
 
 import android.content.Context
+import android.content.Intent
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
+import android.media.audiofx.PresetReverb
+import android.media.audiofx.Virtualizer
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -10,6 +13,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
@@ -17,7 +21,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.AspectMode
 import com.example.data.EqPreset
+import com.example.data.LrcLine
+import com.example.data.LrcLyricsParser
 import com.example.data.MediaItemEntity
+import com.example.data.MusicVibe
 import com.example.data.RepeatModeOption
 import com.example.data.SubtitleCue
 import kotlinx.coroutines.CoroutineScope
@@ -50,6 +57,7 @@ data class PlaybackUiState(
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
+    val playbackPitch: Float = 1.0f,
     val repeatMode: RepeatModeOption = RepeatModeOption.OFF,
     val shuffleEnabled: Boolean = false,
     val aspectMode: AspectMode = AspectMode.FIT,
@@ -67,7 +75,17 @@ data class PlaybackUiState(
     val eqPresetId: String = EqPreset.FLAT.id,
     val eqBands: List<Float> = listOf(0f, 0f, 0f, 0f, 0f),
     val bassBoost: Float = 0f,
+    // PlayX Music Vibe Engine (distinct from video Equalizer)
+    val musicVibe: MusicVibe = MusicVibe.STUDIO,
+    val crossfadeSeconds: Int = 0,
+    // Synced .LRC Lyrics
+    val lrcLines: List<LrcLine> = emptyList(),
+    val activeLyricIndex: Int = -1,
+    val lyricsOffsetMs: Long = 0L,
+    val rawLyricsText: String = "",
+    // Player Surfaces
     val isFullVideoOpen: Boolean = false,
+    val isSonicPlayerOpen: Boolean = false,
     val backgroundAudioOnly: Boolean = false,
     val isMuted: Boolean = false,
     val isMirrored: Boolean = false,
@@ -78,7 +96,12 @@ data class PlaybackUiState(
 @OptIn(UnstableApi::class)
 class PlayerController(
     context: Context,
-    private val onPersistProgress: suspend (Long, Long) -> Unit
+    private val onPersistProgress: suspend (Long, Long) -> Unit,
+    private val onTrackStarted: suspend (Long) -> Unit = {},
+    private val onLoadLyrics: suspend (MediaItemEntity) -> String = { "" },
+    private val onShuffleChanged: suspend (Boolean) -> Unit = {},
+    private val onRepeatChanged: suspend (RepeatModeOption) -> Unit = {},
+    private val onVibeChanged: suspend (MusicVibe) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -87,7 +110,7 @@ class PlayerController(
         .setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
-                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .build(),
             true
         )
@@ -99,14 +122,29 @@ class PlayerController(
 
     private var equalizer: Equalizer? = null
     private var bassBoostFx: BassBoost? = null
+    private var reverbFx: PresetReverb? = null
+    @Suppress("DEPRECATION")
+    private var virtualizerFx: Virtualizer? = null
+
     private var tickerJob: Job? = null
     private var sleepJob: Job? = null
+    private var fadeJob: Job? = null
     private var lastSavedTick = 0L
+    private var crossfadeTriggeredForId: Long = -1L
+    private var serviceStarted = false
+
+    // Proper shuffle history stack so Next never immediately repeats and Previous goes back cleanly
+    private val shuffleHistory = ArrayDeque<Long>()
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _state.update { it.copy(isPlaying = isPlaying) }
-            if (isPlaying) startTicker() else saveProgressNow()
+            if (isPlaying) {
+                ensureMediaServiceRunning()
+                startTicker()
+            } else {
+                saveProgressNow()
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -137,11 +175,23 @@ class PlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val friendlyMessage = when (error.errorCode) {
+                PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+                PlaybackException.ERROR_CODE_IO_NO_PERMISSION ->
+                    "File not found or permission lost. Try Rescan in Library."
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                    "Network stream unavailable. Check your internet connection or URL."
+                PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
+                    "This audio/video codec is not supported by your phone hardware."
+                else -> error.localizedMessage ?: "Unable to play this media file."
+            }
             _state.update {
                 it.copy(
                     isPlaying = false,
                     isBuffering = false,
-                    errorMessage = error.localizedMessage ?: "Unable to play this media format."
+                    errorMessage = friendlyMessage
                 )
             }
         }
@@ -183,9 +233,20 @@ class PlayerController(
     }
 
     init {
+        PlayXoSessionBridge.activePlayer = exoPlayer
         exoPlayer.addListener(listener)
     }
 
+    private fun ensureMediaServiceRunning() {
+        if (serviceStarted) return
+        runCatching {
+            val intent = Intent(appContext, PlayXoPlaybackService::class.java)
+            appContext.startService(intent)
+            serviceStarted = true
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun attachAudioEffects() {
         val sessionId = exoPlayer.audioSessionId
         if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
@@ -194,15 +255,21 @@ class PlayerController(
             equalizer = Equalizer(0, sessionId)
             bassBoostFx?.release()
             bassBoostFx = BassBoost(0, sessionId)
-            applyEqToHardware()
+            reverbFx?.release()
+            reverbFx = PresetReverb(0, sessionId)
+            virtualizerFx?.release()
+            virtualizerFx = Virtualizer(0, sessionId)
+            applyAudioEffects()
         }
     }
 
-    private fun applyEqToHardware() {
+    @Suppress("DEPRECATION")
+    private fun applyAudioEffects() {
         val st = _state.value
+        val isAudioMode = st.currentItem?.isAudioLike == true || st.backgroundAudioOnly
         runCatching {
             equalizer?.let { eq ->
-                eq.enabled = st.eqEnabled
+                eq.enabled = st.eqEnabled && !isAudioMode
                 val range = eq.bandLevelRange
                 val minLevel = range[0].toInt()
                 val maxLevel = range[1].toInt()
@@ -214,9 +281,42 @@ class PlayerController(
                 }
             }
             bassBoostFx?.let { bb ->
-                bb.enabled = st.eqEnabled && st.bassBoost > 0.02f
+                bb.enabled = st.eqEnabled && !isAudioMode && st.bassBoost > 0.02f
                 bb.setStrength((st.bassBoost.coerceIn(0f, 1f) * 1000f).toInt().toShort())
             }
+            val vibe = st.musicVibe
+            reverbFx?.let { rv ->
+                if (isAudioMode && vibe.reverbPreset > 0) {
+                    rv.preset = vibe.reverbPreset
+                    rv.enabled = true
+                } else {
+                    rv.enabled = false
+                }
+            }
+            virtualizerFx?.let { vt ->
+                if (isAudioMode && vibe.virtualizerStrength > 0) {
+                    vt.setStrength(vibe.virtualizerStrength)
+                    vt.enabled = true
+                } else {
+                    vt.enabled = false
+                }
+            }
+        }
+    }
+
+    fun hydratePreferences(
+        shuffleEnabled: Boolean,
+        repeatMode: RepeatModeOption,
+        crossfadeSeconds: Int,
+        musicVibe: MusicVibe
+    ) {
+        _state.update {
+            it.copy(
+                shuffleEnabled = shuffleEnabled,
+                repeatMode = repeatMode,
+                crossfadeSeconds = crossfadeSeconds.coerceIn(0, 8),
+                musicVibe = musicVibe
+            )
         }
     }
 
@@ -224,12 +324,33 @@ class PlayerController(
         item: MediaItemEntity,
         queue: List<MediaItemEntity> = listOf(item),
         openFullVideo: Boolean = item.isVideoLike,
+        openSonicPlayer: Boolean = false,
         autoResume: Boolean = true,
-        defaultSpeed: Float = _state.value.playbackSpeed
+        defaultSpeed: Float = _state.value.playbackSpeed,
+        fromSkip: Boolean = false
     ) {
-        val startPos = if (autoResume && item.lastPositionMs > 3_000L &&
+        // Record previous track in shuffle history so Back returns reliably
+        val prevId = _state.value.currentItem?.id
+        if (prevId != null && prevId != item.id && fromSkip) {
+            if (shuffleHistory.lastOrNull() != prevId) {
+                shuffleHistory.addLast(prevId)
+                if (shuffleHistory.size > 40) shuffleHistory.removeFirst()
+            }
+        }
+
+        // Smart Auto-Resume: resume videos & long audio (>15 min); start normal songs at 0:00
+        val isLongAudio = item.isAudioLike && item.durationMs > 15 * 60_000L
+        val shouldResume = autoResume && (item.isVideoLike || isLongAudio) &&
+            item.lastPositionMs > 3_000L &&
             (item.durationMs <= 0L || item.lastPositionMs < item.durationMs - 5_000L)
-        ) item.lastPositionMs else 0L
+        val startPos = if (shouldResume) item.lastPositionMs else 0L
+
+        // For audio, apply the active MusicVibe speed & pitch (never accidentally play songs at video's 2x speed!)
+        val activeVibe = _state.value.musicVibe
+        val effectiveSpeed = if (item.isAudioLike) activeVibe.speed else defaultSpeed
+        val effectivePitch = if (item.isAudioLike) activeVibe.pitch else 1.0f
+
+        crossfadeTriggeredForId = -1L
 
         _state.update {
             it.copy(
@@ -238,13 +359,19 @@ class PlayerController(
                 durationMs = item.durationMs,
                 currentPositionMs = startPos,
                 errorMessage = null,
-                playbackSpeed = defaultSpeed,
+                playbackSpeed = effectiveSpeed,
+                playbackPitch = effectivePitch,
                 loopPointAMs = null,
                 loopPointBMs = null,
                 subtitleCues = emptyList(),
                 activeSubtitleText = null,
+                lrcLines = emptyList(),
+                activeLyricIndex = -1,
+                lyricsOffsetMs = 0L,
+                rawLyricsText = "",
                 isFullVideoOpen = openFullVideo,
-                backgroundAudioOnly = false
+                isSonicPlayerOpen = if (openFullVideo) false else openSonicPlayer,
+                backgroundAudioOnly = !openFullVideo && item.isVideoLike
             )
         }
 
@@ -254,21 +381,60 @@ class PlayerController(
                 MediaMetadata.Builder()
                     .setTitle(item.title)
                     .setArtist(item.artist.ifBlank { item.folderName })
+                    .setAlbumTitle(item.album.ifBlank { item.folderName })
                     .build()
             )
             .build()
 
         exoPlayer.setMediaItem(mediaItem, startPos)
-        exoPlayer.setPlaybackSpeed(defaultSpeed)
+        exoPlayer.playbackParameters = PlaybackParameters(effectiveSpeed, effectivePitch)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+        applyAudioEffects()
+
+        // Smooth fade-in when crossfade is active for music
+        fadeJob?.cancel()
+        if (!_state.value.isMuted) {
+            if (item.isAudioLike && _state.value.crossfadeSeconds > 0 && fromSkip) {
+                startVolumeFade(from = 0.08f, to = 1f, durationMs = (_state.value.crossfadeSeconds * 450L).coerceIn(400L, 2500L))
+            } else {
+                exoPlayer.volume = 1f
+            }
+        }
+
         startTicker()
+
+        // Increment play count + load synced lyrics asynchronously
+        if (item.id > 0L) {
+            scope.launch(Dispatchers.IO) { onTrackStarted(item.id) }
+            scope.launch {
+                val raw = runCatching { onLoadLyrics(item) }.getOrDefault("")
+                if (_state.value.currentItem?.id == item.id && raw.isNotBlank()) {
+                    applyRawLyrics(raw)
+                }
+            }
+        }
+    }
+
+    private fun startVolumeFade(from: Float, to: Float, durationMs: Long) {
+        fadeJob?.cancel()
+        fadeJob = scope.launch {
+            val steps = 16
+            val stepDelay = (durationMs / steps).coerceAtLeast(30L)
+            for (i in 0..steps) {
+                if (_state.value.isMuted) break
+                val t = i.toFloat() / steps
+                exoPlayer.volume = (from + (to - from) * t).coerceIn(0f, 1f)
+                delay(stepDelay)
+            }
+        }
     }
 
     fun togglePlayPause() {
         if (exoPlayer.isPlaying) {
             exoPlayer.pause()
         } else {
+            if (!_state.value.isMuted) exoPlayer.volume = 1f
             if (exoPlayer.playbackState == Player.STATE_ENDED) {
                 exoPlayer.seekTo(0L)
             }
@@ -285,7 +451,13 @@ class PlayerController(
         val max = exoPlayer.duration.takeIf { it > 0L } ?: _state.value.durationMs
         val target = if (max > 0L) positionMs.coerceIn(0L, max) else positionMs.coerceAtLeast(0L)
         exoPlayer.seekTo(target)
-        _state.update { it.copy(currentPositionMs = target, activeSubtitleText = findSubtitleAt(target)) }
+        _state.update {
+            it.copy(
+                currentPositionMs = target,
+                activeSubtitleText = findSubtitleAt(target),
+                activeLyricIndex = LrcLyricsParser.activeLineIndex(it.lrcLines, target, it.lyricsOffsetMs)
+            )
+        }
     }
 
     fun seekBy(deltaMs: Long) {
@@ -294,8 +466,28 @@ class PlayerController(
 
     fun setPlaybackSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.25f, 3.0f)
-        exoPlayer.setPlaybackSpeed(clamped)
+        val pitch = _state.value.playbackPitch
+        exoPlayer.playbackParameters = PlaybackParameters(clamped, pitch)
         _state.update { it.copy(playbackSpeed = clamped) }
+    }
+
+    fun setMusicVibe(vibe: MusicVibe) {
+        _state.update {
+            it.copy(
+                musicVibe = vibe,
+                playbackSpeed = vibe.speed,
+                playbackPitch = vibe.pitch
+            )
+        }
+        if (_state.value.currentItem?.isAudioLike == true) {
+            exoPlayer.playbackParameters = PlaybackParameters(vibe.speed, vibe.pitch)
+        }
+        applyAudioEffects()
+        scope.launch { onVibeChanged(vibe) }
+    }
+
+    fun setCrossfadeSeconds(seconds: Int) {
+        _state.update { it.copy(crossfadeSeconds = seconds.coerceIn(0, 8)) }
     }
 
     fun cycleRepeatMode() {
@@ -305,10 +497,13 @@ class PlayerController(
             RepeatModeOption.ONE -> RepeatModeOption.OFF
         }
         _state.update { it.copy(repeatMode = next) }
+        scope.launch { onRepeatChanged(next) }
     }
 
     fun toggleShuffle() {
-        _state.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+        val next = !_state.value.shuffleEnabled
+        _state.update { it.copy(shuffleEnabled = next) }
+        scope.launch { onShuffleChanged(next) }
     }
 
     fun cycleAspectMode() {
@@ -318,7 +513,23 @@ class PlayerController(
     }
 
     fun setFullVideoOpen(open: Boolean, backgroundAudio: Boolean = false) {
-        _state.update { it.copy(isFullVideoOpen = open, backgroundAudioOnly = backgroundAudio) }
+        _state.update {
+            it.copy(
+                isFullVideoOpen = open,
+                isSonicPlayerOpen = if (open) false else it.isSonicPlayerOpen,
+                backgroundAudioOnly = backgroundAudio
+            )
+        }
+        applyAudioEffects()
+    }
+
+    fun setSonicPlayerOpen(open: Boolean) {
+        _state.update {
+            it.copy(
+                isSonicPlayerOpen = open,
+                isFullVideoOpen = if (open) false else it.isFullVideoOpen
+            )
+        }
     }
 
     fun toggleMute() {
@@ -340,11 +551,106 @@ class PlayerController(
         }
     }
 
+    // --- Queue Management ---
+    fun playNextInQueue(item: MediaItemEntity) {
+        val st = _state.value
+        if (st.currentItem == null) {
+            playMedia(item, listOf(item), openFullVideo = item.isVideoLike, openSonicPlayer = false)
+            return
+        }
+        val list = st.queue.toMutableList()
+        list.removeAll { it.id == item.id && it.id != st.currentItem.id }
+        val curIdx = list.indexOfFirst { it.id == st.currentItem.id }
+        val insertIdx = if (curIdx >= 0) (curIdx + 1).coerceAtMost(list.size) else list.size
+        list.add(insertIdx, item)
+        _state.update { it.copy(queue = list) }
+    }
+
+    fun addToQueue(item: MediaItemEntity) {
+        val st = _state.value
+        if (st.currentItem == null) {
+            playMedia(item, listOf(item), openFullVideo = item.isVideoLike, openSonicPlayer = false)
+            return
+        }
+        if (st.queue.any { it.id == item.id }) return
+        _state.update { it.copy(queue = it.queue + item) }
+    }
+
+    fun removeFromQueue(index: Int) {
+        val st = _state.value
+        if (index !in st.queue.indices) return
+        val target = st.queue[index]
+        if (target.id == st.currentItem?.id) return // keep currently playing item intact
+        val updated = st.queue.toMutableList().also { it.removeAt(index) }
+        _state.update { it.copy(queue = updated) }
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        val st = _state.value
+        if (fromIndex !in st.queue.indices || toIndex !in st.queue.indices || fromIndex == toIndex) return
+        val updated = st.queue.toMutableList()
+        val item = updated.removeAt(fromIndex)
+        updated.add(toIndex, item)
+        _state.update { it.copy(queue = updated) }
+    }
+
+    fun clearUpNext() {
+        val current = _state.value.currentItem ?: return
+        _state.update { it.copy(queue = listOf(current)) }
+    }
+
+    fun jumpToQueueIndex(index: Int) {
+        val st = _state.value
+        val item = st.queue.getOrNull(index) ?: return
+        playMedia(
+            item = item,
+            queue = st.queue,
+            openFullVideo = st.isFullVideoOpen,
+            openSonicPlayer = st.isSonicPlayerOpen,
+            autoResume = false,
+            fromSkip = true
+        )
+    }
+
+    // --- Lyrics Controls ---
+    fun applyRawLyrics(rawText: String) {
+        val parsed = LrcLyricsParser.parse(rawText)
+        _state.update {
+            it.copy(
+                rawLyricsText = rawText,
+                lrcLines = parsed,
+                lyricsOffsetMs = 0L,
+                activeLyricIndex = LrcLyricsParser.activeLineIndex(parsed, it.currentPositionMs, 0L)
+            )
+        }
+    }
+
+    fun adjustLyricsOffset(deltaMs: Long) {
+        _state.update {
+            val next = (it.lyricsOffsetMs + deltaMs).coerceIn(-15_000L, 15_000L)
+            it.copy(
+                lyricsOffsetMs = next,
+                activeLyricIndex = LrcLyricsParser.activeLineIndex(it.lrcLines, it.currentPositionMs, next)
+            )
+        }
+    }
+
+    fun resetLyricsOffset() {
+        _state.update {
+            it.copy(
+                lyricsOffsetMs = 0L,
+                activeLyricIndex = LrcLyricsParser.activeLineIndex(it.lrcLines, it.currentPositionMs, 0L)
+            )
+        }
+    }
+
     fun stopAndClose() {
         saveProgressNow()
+        fadeJob?.cancel()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         sleepJob?.cancel()
+        shuffleHistory.clear()
         _state.update {
             it.copy(
                 currentItem = null,
@@ -352,6 +658,7 @@ class PlayerController(
                 currentPositionMs = 0L,
                 durationMs = 0L,
                 isFullVideoOpen = false,
+                isSonicPlayerOpen = false,
                 backgroundAudioOnly = false,
                 sleepTimerRemainingSec = 0,
                 errorMessage = null
@@ -364,14 +671,24 @@ class PlayerController(
         val current = st.currentItem ?: return false
         if (st.queue.size <= 1) return false
         val nextItem = if (st.shuffleEnabled) {
-            st.queue.filter { it.id != current.id }.randomOrNull() ?: current
+            val recentSet = shuffleHistory.takeLast(minOf(6, st.queue.size / 2)).toSet()
+            val candidates = st.queue.filter { it.id != current.id && it.id !in recentSet }
+                .ifEmpty { st.queue.filter { it.id != current.id } }
+            candidates.randomOrNull() ?: current
         } else {
             val idx = st.queue.indexOfFirst { it.id == current.id }
             if (idx < 0) st.queue.first()
             else if (idx + 1 < st.queue.size) st.queue[idx + 1]
             else if (autoWrap) st.queue.first() else return false
         }
-        playMedia(nextItem, st.queue, openFullVideo = st.isFullVideoOpen, autoResume = false)
+        playMedia(
+            item = nextItem,
+            queue = st.queue,
+            openFullVideo = st.isFullVideoOpen,
+            openSonicPlayer = st.isSonicPlayerOpen,
+            autoResume = false,
+            fromSkip = true
+        )
         return true
     }
 
@@ -383,9 +700,24 @@ class PlayerController(
         val st = _state.value
         val current = st.currentItem ?: return
         if (st.queue.size <= 1) return
-        val idx = st.queue.indexOfFirst { it.id == current.id }
-        val prevItem = if (idx <= 0) st.queue.last() else st.queue[idx - 1]
-        playMedia(prevItem, st.queue, openFullVideo = st.isFullVideoOpen, autoResume = false)
+
+        val prevFromHistory = if (st.shuffleEnabled && shuffleHistory.isNotEmpty()) {
+            val lastId = shuffleHistory.removeLast()
+            st.queue.firstOrNull { it.id == lastId }
+        } else null
+
+        val prevItem = prevFromHistory ?: run {
+            val idx = st.queue.indexOfFirst { it.id == current.id }
+            if (idx <= 0) st.queue.last() else st.queue[idx - 1]
+        }
+        playMedia(
+            item = prevItem,
+            queue = st.queue,
+            openFullVideo = st.isFullVideoOpen,
+            openSonicPlayer = st.isSonicPlayerOpen,
+            autoResume = false,
+            fromSkip = false
+        )
     }
 
     fun toggleLoopAB() {
@@ -455,8 +787,12 @@ class PlayerController(
         _state.update { it.copy(errorMessage = null) }
     }
 
+    /**
+     * Sleep timer with gentle 10-second volume fade-out so playback never cuts abruptly.
+     */
     fun setSleepTimerMinutes(minutes: Int) {
         sleepJob?.cancel()
+        if (!_state.value.isMuted) exoPlayer.volume = 1f
         if (minutes <= 0) {
             _state.update { it.copy(sleepTimerRemainingSec = 0) }
             return
@@ -468,9 +804,13 @@ class PlayerController(
             while (remaining > 0) {
                 delay(1000L)
                 remaining--
+                if (!_state.value.isMuted && remaining in 1..10) {
+                    exoPlayer.volume = (remaining / 10f).coerceIn(0.05f, 1f)
+                }
                 _state.update { it.copy(sleepTimerRemainingSec = remaining) }
             }
             pause()
+            if (!_state.value.isMuted) exoPlayer.volume = 1f
         }
     }
 
@@ -483,7 +823,7 @@ class PlayerController(
                 bassBoost = bassBoost.coerceIn(0f, 1f)
             )
         }
-        applyEqToHardware()
+        applyAudioEffects()
     }
 
     private fun findSubtitleAt(
@@ -509,11 +849,24 @@ class PlayerController(
                     exoPlayer.seekTo(st.loopPointAMs)
                 }
 
+                // Gentle Crossfade fade-out before natural track end for music
+                val cur = st.currentItem
+                val fadeMs = st.crossfadeSeconds * 1000L
+                if (cur != null && cur.isAudioLike && fadeMs > 0L && st.queue.size > 1 &&
+                    st.repeatMode != RepeatModeOption.ONE && dur > fadeMs + 4_000L &&
+                    exoPlayer.isPlaying && crossfadeTriggeredForId != cur.id &&
+                    pos >= dur - fadeMs
+                ) {
+                    crossfadeTriggeredForId = cur.id
+                    skipNext(autoWrap = st.repeatMode == RepeatModeOption.ALL)
+                }
+
                 _state.update {
                     it.copy(
                         currentPositionMs = pos,
                         durationMs = dur,
-                        activeSubtitleText = findSubtitleAt(pos, it.subtitleCues)
+                        activeSubtitleText = findSubtitleAt(pos, it.subtitleCues),
+                        activeLyricIndex = LrcLyricsParser.activeLineIndex(it.lrcLines, pos, it.lyricsOffsetMs)
                     )
                 }
 
@@ -522,7 +875,7 @@ class PlayerController(
                     lastSavedTick = now
                     saveProgressNow()
                 }
-                delay(250L)
+                delay(220L)
             }
         }
     }
@@ -541,9 +894,15 @@ class PlayerController(
         saveProgressNow()
         tickerJob?.cancel()
         sleepJob?.cancel()
+        fadeJob?.cancel()
         runCatching { equalizer?.release() }
         runCatching { bassBoostFx?.release() }
+        runCatching { reverbFx?.release() }
+        runCatching { virtualizerFx?.release() }
         exoPlayer.removeListener(listener)
+        if (PlayXoSessionBridge.activePlayer === exoPlayer) {
+            PlayXoSessionBridge.activePlayer = null
+        }
         exoPlayer.release()
         scope.cancel()
     }

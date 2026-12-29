@@ -155,14 +155,63 @@ object MediaMetaHelper {
             null
         }
 
+    suspend fun getOrCreateAlbumArt(context: Context, mediaId: Long, uriString: String): File? =
+        withContext(Dispatchers.IO) {
+            val cacheDir = File(context.cacheDir, "playxo_art").apply { mkdirs() }
+            val artFile = File(cacheDir, "art_$mediaId.jpg")
+            if (artFile.exists() && artFile.length() > 0L) return@withContext artFile
+            val missMarker = File(cacheDir, "art_${mediaId}.none")
+            if (missMarker.exists()) return@withContext null
+
+            val uri = Uri.parse(uriString)
+            if (uri.scheme == "http" || uri.scheme == "https") return@withContext null
+
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, uri)
+                val bytes = retriever.embeddedPicture
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val decoded = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (decoded != null) {
+                        val maxSide = 600
+                        val scaled = if (decoded.width > maxSide || decoded.height > maxSide) {
+                            val ratio = minOf(maxSide.toFloat() / decoded.width, maxSide.toFloat() / decoded.height)
+                            Bitmap.createScaledBitmap(
+                                decoded,
+                                (decoded.width * ratio).toInt().coerceAtLeast(1),
+                                (decoded.height * ratio).toInt().coerceAtLeast(1),
+                                true
+                            )
+                        } else decoded
+                        FileOutputStream(artFile).use { out ->
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 86, out)
+                        }
+                        if (scaled !== decoded) decoded.recycle()
+                        scaled.recycle()
+                        return@withContext artFile
+                    }
+                }
+                runCatching { missMarker.createNewFile() }
+            } catch (_: Exception) {
+                runCatching { missMarker.createNewFile() }
+                return@withContext null
+            } finally {
+                runCatching { retriever.release() }
+            }
+            null
+        }
+
     fun getThumbnailCacheSizeBytes(context: Context): Long {
-        val dir = File(context.cacheDir, "playxo_thumbs")
-        if (!dir.exists()) return 0L
-        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        val thumbs = File(context.cacheDir, "playxo_thumbs")
+        val art = File(context.cacheDir, "playxo_art")
+        val s1 = if (thumbs.exists()) thumbs.walkTopDown().filter { it.isFile }.sumOf { it.length() } else 0L
+        val s2 = if (art.exists()) art.walkTopDown().filter { it.isFile }.sumOf { it.length() } else 0L
+        return s1 + s2
     }
 
     fun clearThumbnailCache(context: Context) {
         File(context.cacheDir, "playxo_thumbs").deleteRecursively()
+        File(context.cacheDir, "playxo_art").deleteRecursively()
     }
 }
 

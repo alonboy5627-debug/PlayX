@@ -17,10 +17,18 @@ enum class SortOption(val id: String) {
     SIZE("size")
 }
 
-enum class RepeatModeOption {
-    OFF,
-    ALL,
-    ONE
+enum class MusicSortOption(val id: String) {
+    RECENT("recent"),
+    MOST_PLAYED("most_played"),
+    NAME("name"),
+    DURATION("duration"),
+    SIZE("size")
+}
+
+enum class RepeatModeOption(val id: String) {
+    OFF("off"),
+    ALL("all"),
+    ONE("one")
 }
 
 enum class AspectMode(val label: String) {
@@ -39,6 +47,38 @@ enum class EqPreset(val id: String, val label: String, val levels: List<Float>, 
     ELECTRONIC("electronic", "EDM", listOf(0.7f, 0.35f, -0.15f, 0.45f, 0.65f), 0.7f)
 }
 
+/**
+ * PlayX Signature Music Vibe Modes powered by real PlaybackParameters (speed/pitch),
+ * PresetReverb, and Virtualizer audio effects.
+ */
+enum class MusicVibe(
+    val id: String,
+    val labelEn: String,
+    val labelBn: String,
+    val speed: Float,
+    val pitch: Float,
+    val reverbPreset: Short,
+    val virtualizerStrength: Short
+) {
+    STUDIO("studio", "Studio", "স্টুডিও", 1.0f, 1.0f, 0, 0),
+    SLOWED_REVERB("slowed_reverb", "Slowed+Reverb", "স্লোড+রিভার্ব", 0.86f, 0.90f, 5, 450),
+    NIGHTCORE("nightcore", "Nightcore", "নাইটকোর", 1.22f, 1.18f, 1, 200),
+    SURROUND_3D("surround_3d", "3D Hall", "৩ডি হল", 1.0f, 1.0f, 6, 950),
+    LOFI_CHILL("lofi_chill", "Lo-Fi Chill", "লো-ফাই চিল", 0.94f, 0.96f, 2, 300),
+    CLEAR_VOICE("clear_voice", "Clear Voice", "ক্লিয়ার ভয়েস", 1.15f, 1.0f, 0, 0);
+
+    fun label(isBn: Boolean): String = if (isBn) labelBn else labelEn
+
+    companion object {
+        fun fromId(id: String): MusicVibe = entries.firstOrNull { it.id == id } ?: STUDIO
+    }
+}
+
+data class LrcLine(
+    val timeMs: Long,
+    val text: String
+)
+
 @Entity(
     tableName = "media_items",
     indices = [Index(value = ["uriString"], unique = true)]
@@ -55,6 +95,8 @@ data class MediaItemEntity(
     val height: Int = 0,
     val mimeType: String = "",
     val artist: String = "",
+    val album: String = "",
+    val playCount: Int = 0,
     val isFavorite: Boolean = false,
     val isPrivate: Boolean = false,
     val isConverted: Boolean = false,

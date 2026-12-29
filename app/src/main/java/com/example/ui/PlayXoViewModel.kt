@@ -46,9 +46,15 @@ class PlayXoViewModel(application: Application) : AndroidViewModel(application) 
     private val repository = PlayXoRepository(application, database.dao())
     val prefsRepo = PreferencesRepository(application)
 
-    val playerController = PlayerController(application) { id, pos ->
-        repository.updateProgress(id, pos)
-    }
+    val playerController = PlayerController(
+        context = application,
+        onPersistProgress = { id, pos -> repository.updateProgress(id, pos) },
+        onTrackStarted = { id -> repository.incrementPlayCount(id) },
+        onLoadLyrics = { item -> repository.loadLyricsForItem(item) },
+        onShuffleChanged = { enabled -> prefsRepo.setShuffleEnabled(enabled) },
+        onRepeatChanged = { mode -> prefsRepo.setRepeatMode(mode) },
+        onVibeChanged = { vibe -> prefsRepo.setMusicVibe(vibe.id) }
+    )
 
     val playbackState: StateFlow<PlaybackUiState> = playerController.state
 
@@ -125,6 +131,12 @@ class PlayXoViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val saved = prefsRepo.preferencesFlow.first()
             playerController.updateEq(saved.eqEnabled, saved.eqPresetId, saved.eqBands, saved.bassBoost)
+            playerController.hydratePreferences(
+                shuffleEnabled = saved.shuffleEnabled,
+                repeatMode = saved.repeatMode,
+                crossfadeSeconds = saved.crossfadeSeconds,
+                musicVibe = com.example.data.MusicVibe.fromId(saved.musicVibeId)
+            )
             playerController.setPlaybackSpeed(saved.defaultSpeed)
             if (_hasMediaPermission.value) {
                 autoScanDeviceMedia(showToastIfEmpty = false)
@@ -223,7 +235,12 @@ class PlayXoViewModel(application: Application) : AndroidViewModel(application) 
         _showSearchSheet.value = show
     }
 
-    fun playMedia(item: MediaItemEntity, queue: List<MediaItemEntity> = emptyList(), openFullVideo: Boolean = item.isVideoLike) {
+    fun playMedia(
+        item: MediaItemEntity,
+        queue: List<MediaItemEntity> = emptyList(),
+        openFullVideo: Boolean = item.isVideoLike,
+        openSonicPlayer: Boolean = false
+    ) {
         val prefs = preferences.value
         val activeQueue = if (queue.isNotEmpty()) queue else {
             if (item.isAudioLike) audioTracks.value else videos.value
@@ -232,6 +249,7 @@ class PlayXoViewModel(application: Application) : AndroidViewModel(application) 
             item = item,
             queue = activeQueue.ifEmpty { listOf(item) },
             openFullVideo = openFullVideo,
+            openSonicPlayer = openSonicPlayer,
             autoResume = prefs.autoResume,
             defaultSpeed = prefs.defaultSpeed
         )
@@ -474,6 +492,83 @@ class PlayXoViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setSortOption(option: SortOption) {
         viewModelScope.launch { prefsRepo.setSortOption(option) }
+    }
+
+    fun setMusicSortOption(option: com.example.data.MusicSortOption) {
+        viewModelScope.launch { prefsRepo.setMusicSortOption(option) }
+    }
+
+    fun setHideShortAudio(hide: Boolean) {
+        viewModelScope.launch { prefsRepo.setHideShortAudio(hide) }
+    }
+
+    fun setCrossfadeSeconds(seconds: Int) {
+        playerController.setCrossfadeSeconds(seconds)
+        viewModelScope.launch { prefsRepo.setCrossfadeSeconds(seconds) }
+    }
+
+    fun setMusicVibe(vibe: com.example.data.MusicVibe) {
+        playerController.setMusicVibe(vibe)
+    }
+
+    fun playNextInQueue(item: MediaItemEntity) {
+        playerController.playNextInQueue(item)
+        viewModelScope.launch { _toastMessage.emit("Playing next: \"${item.title}\"") }
+    }
+
+    fun addToQueue(item: MediaItemEntity) {
+        playerController.addToQueue(item)
+        viewModelScope.launch { _toastMessage.emit("Added to Up Next: \"${item.title}\"") }
+    }
+
+    fun cleanupDuplicates() {
+        viewModelScope.launch {
+            val removed = repository.cleanupMissingAndDuplicates()
+            val msg = if (removed > 0) "Cleaned $removed duplicate / missing item(s)" else "Library is already clean — no duplicates!"
+            _toastMessage.emit(msg)
+        }
+    }
+
+    fun loadLyricsFromFile(uri: Uri) {
+        val current = playbackState.value.currentItem ?: return
+        viewModelScope.launch {
+            val raw = repository.readLyricsFile(uri)
+            if (raw.isBlank()) {
+                _toastMessage.emit("Selected lyrics file is empty")
+            } else {
+                repository.saveLyricsForItem(current.id, raw)
+                playerController.applyRawLyrics(raw)
+                _toastMessage.emit("Synced lyrics loaded!")
+            }
+        }
+    }
+
+    fun saveLyricsForCurrent(rawText: String) {
+        val current = playbackState.value.currentItem ?: return
+        viewModelScope.launch {
+            repository.saveLyricsForItem(current.id, rawText)
+            playerController.applyRawLyrics(rawText)
+            _toastMessage.emit(if (rawText.isBlank()) "Lyrics cleared" else "Lyrics saved locally")
+        }
+    }
+
+    fun trimAudioTrack(item: MediaItemEntity, startMs: Long, endMs: Long) {
+        if (_trimStatus.value.isRunning) {
+            viewModelScope.launch { _toastMessage.emit("Another trim job is already running") }
+            return
+        }
+        viewModelScope.launch {
+            _trimStatus.value = ConversionStatus(isRunning = true, progress = 0f, sourceTitle = item.title)
+            val result = repository.trimAudioTrack(item, startMs, endMs) { p ->
+                _trimStatus.value = _trimStatus.value.copy(progress = p)
+            }
+            _trimStatus.value = ConversionStatus(isRunning = false, progress = 0f, sourceTitle = "")
+            result.onSuccess { clip ->
+                _toastMessage.emit("Saved clip \"${clip.title}\" to Music → Music Clips")
+            }.onFailure { err ->
+                _toastMessage.emit(err.message ?: "Unable to trim this audio file")
+            }
+        }
     }
 
     fun clearHistory() {

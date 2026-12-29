@@ -66,14 +66,33 @@ import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.MeScreen
 import com.example.ui.screens.MusicScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.SonicMusicPlayerScreen
 import com.example.ui.screens.ToolsScreen
 import com.example.ui.screens.VaultScreen
 import com.example.ui.screens.VideoPlayerScreen
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RangeSlider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
+import com.example.data.Formatters
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.LuminousMint
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.PlayXoTheme
 import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 
 class MainActivity : ComponentActivity() {
 
@@ -150,6 +169,7 @@ private fun PlayXoAppRoot(
 
     var actionItem by remember { mutableStateOf<MediaItemEntity?>(null) }
     var playlistTargetItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    var cutTargetAudio by remember { mutableStateOf<MediaItemEntity?>(null) }
 
     val mediaPermissions = remember {
         when {
@@ -210,6 +230,12 @@ private fun PlayXoAppRoot(
         uri?.let { viewModel.loadSubtitleFile(it) }
     }
 
+    val pickLyricsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri?.let { viewModel.loadLyricsFromFile(it) }
+    }
+
     // Auto-prompt media permission once on first launch so device videos & music populate automatically
     LaunchedEffect(hasMediaPermission, prefs.hasPromptedPermission) {
         if (!hasMediaPermission && !prefs.hasPromptedPermission) {
@@ -235,11 +261,11 @@ private fun PlayXoAppRoot(
         }
     }
 
-    if (currentTab != PlayXoTab.VIDEO && !playbackState.isFullVideoOpen && !showSettings && !showVault) {
+    if (currentTab != PlayXoTab.VIDEO && !playbackState.isFullVideoOpen && !playbackState.isSonicPlayerOpen && !showSettings && !showVault) {
         BackHandler { viewModel.selectTab(PlayXoTab.VIDEO) }
     }
 
-    val hasMiniBar = playbackState.currentItem != null && !playbackState.isFullVideoOpen
+    val hasMiniBar = playbackState.currentItem != null && !playbackState.isFullVideoOpen && !playbackState.isSonicPlayerOpen
     val bottomContentPad = if (hasMiniBar) 174.dp else 106.dp
     val totalMediaBytes = remember(videos, audioTracks) {
         videos.sumOf { it.sizeBytes } + audioTracks.sumOf { it.sizeBytes }
@@ -306,18 +332,26 @@ private fun PlayXoAppRoot(
                         playlists = playlists,
                         playlistRefs = playlistRefs,
                         playbackState = playbackState,
+                        musicSortOption = prefs.musicSortOption,
+                        hideShortAudio = prefs.hideShortAudio,
                         hasMediaPermission = hasMediaPermission,
                         onRequestAutoScan = { requestMediaPermissionsLauncher.launch(mediaPermissions) },
                         onRescanMedia = { viewModel.autoScanDeviceMedia(showToastIfEmpty = true) },
-                        onOpenSearch = { viewModel.setShowSearchSheet(true) },
                         onBrowseAudioFiles = { browseAudioFilesLauncher.launch(arrayOf("*/*")) },
-                        onPlayTrack = { track, queue -> viewModel.playMedia(track, queue, openFullVideo = false) },
+                        onSortChange = { viewModel.setMusicSortOption(it) },
+                        onToggleHideShort = { viewModel.setHideShortAudio(!prefs.hideShortAudio) },
+                        onCleanDuplicates = { viewModel.cleanupDuplicates() },
+                        onPlayTrack = { track, queue, openFull ->
+                            viewModel.playMedia(track, queue, openFullVideo = false, openSonicPlayer = openFull)
+                        },
+                        onOpenSonicPlayer = { viewModel.playerController.setSonicPlayerOpen(true) },
                         onTogglePlay = { viewModel.playerController.togglePlayPause() },
                         onSeek = { viewModel.playerController.seekTo(it) },
                         onNext = { viewModel.playerController.skipNext() },
                         onPrev = { viewModel.playerController.skipPrevious() },
                         onToggleShuffle = { viewModel.playerController.toggleShuffle() },
                         onCycleRepeat = { viewModel.playerController.cycleRepeatMode() },
+                        onToggleFavorite = { viewModel.toggleFavorite(it) },
                         onMoreTrack = { actionItem = it },
                         onCreatePlaylist = { name, isVid -> viewModel.createPlaylist(name, isVid) },
                         onDeletePlaylist = { viewModel.deletePlaylist(it) },
@@ -384,7 +418,7 @@ private fun PlayXoAppRoot(
         }
 
         // Persistent Mini Player + 4-Tab PLAYit Glass Pill Navigation
-        if (!playbackState.isFullVideoOpen && !showSettings && !showVault) {
+        if (!playbackState.isFullVideoOpen && !playbackState.isSonicPlayerOpen && !showSettings && !showVault) {
             Column(
                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
             ) {
@@ -398,10 +432,10 @@ private fun PlayXoAppRoot(
                             state = playbackState,
                             onOpenFull = {
                                 val current = playbackState.currentItem
-                                if (current != null && current.isVideoLike) {
+                                if (current != null && current.isVideoLike && !playbackState.backgroundAudioOnly) {
                                     viewModel.playerController.setFullVideoOpen(true, backgroundAudio = false)
                                 } else {
-                                    viewModel.selectTab(PlayXoTab.MUSIC)
+                                    viewModel.playerController.setSonicPlayerOpen(true)
                                 }
                             },
                             onTogglePlay = { viewModel.playerController.togglePlayPause() },
@@ -448,9 +482,54 @@ private fun PlayXoAppRoot(
                 onLanguageChange = { viewModel.setLanguage(it) },
                 onSpeedChange = { viewModel.setDefaultSpeed(it) },
                 onAutoResumeChange = { viewModel.setAutoResume(it) },
+                onCrossfadeChange = { viewModel.setCrossfadeSeconds(it) },
+                onHideShortAudioChange = { viewModel.setHideShortAudio(it) },
                 onClearHistory = { viewModel.clearHistory() },
                 onClearCache = { viewModel.clearCache() },
+                onVerifyCurrentPin = { viewModel.unlockVault(it) },
                 onResetPin = { viewModel.setupVaultPin(it) }
+            )
+        }
+
+        // Full-Screen PlayX Sonic Music Player Overlay
+        AnimatedVisibility(
+            visible = playbackState.isSonicPlayerOpen && playbackState.currentItem != null,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut()
+        ) {
+            val liveTrack = remember(playbackState.currentItem, audioTracks, allPublicMedia) {
+                playbackState.currentItem?.let { cur ->
+                    audioTracks.firstOrNull { it.id == cur.id }
+                        ?: allPublicMedia.firstOrNull { it.id == cur.id }
+                        ?: cur
+                }
+            }
+            SonicMusicPlayerScreen(
+                strings = strings,
+                state = playbackState,
+                currentTrackLive = liveTrack,
+                onClose = { viewModel.playerController.setSonicPlayerOpen(false) },
+                onTogglePlay = { viewModel.playerController.togglePlayPause() },
+                onSeekTo = { viewModel.playerController.seekTo(it) },
+                onNext = { viewModel.playerController.skipNext() },
+                onPrev = { viewModel.playerController.skipPrevious() },
+                onToggleShuffle = { viewModel.playerController.toggleShuffle() },
+                onCycleRepeat = { viewModel.playerController.cycleRepeatMode() },
+                onToggleFavorite = { viewModel.toggleFavorite(it) },
+                onToggleLoopAB = { viewModel.playerController.toggleLoopAB() },
+                onSelectVibe = { viewModel.setMusicVibe(it) },
+                onCrossfadeChange = { viewModel.setCrossfadeSeconds(it) },
+                onSleepTimer = { viewModel.playerController.setSleepTimerMinutes(it) },
+                onPickLyricsFile = { pickLyricsLauncher.launch(arrayOf("*/*")) },
+                onSaveLyricsText = { viewModel.saveLyricsForCurrent(it) },
+                onLyricsOffsetDelta = { viewModel.playerController.adjustLyricsOffset(it) },
+                onLyricsOffsetReset = { viewModel.playerController.resetLyricsOffset() },
+                onJumpQueueIndex = { viewModel.playerController.jumpToQueueIndex(it) },
+                onMoveQueueItem = { from, to -> viewModel.playerController.moveQueueItem(from, to) },
+                onRemoveQueueItem = { viewModel.playerController.removeFromQueue(it) },
+                onClearUpNext = { viewModel.playerController.clearUpNext() },
+                onShare = { viewModel.shareMedia(context, it) },
+                onCutAudio = { track, start, end -> viewModel.trimAudioTrack(track, start, end) }
             )
         }
 
@@ -529,11 +608,20 @@ private fun PlayXoAppRoot(
         MediaActionBottomSheet(
             item = item,
             onDismiss = { actionItem = null },
-            onPlay = { viewModel.playMedia(item) },
-            onPlayAsAudio = { viewModel.playMedia(item, listOf(item), openFullVideo = false) },
+            onPlay = {
+                viewModel.playMedia(
+                    item = item,
+                    openFullVideo = item.isVideoLike,
+                    openSonicPlayer = item.isAudioLike
+                )
+            },
+            onPlayAsAudio = { viewModel.playMedia(item, listOf(item), openFullVideo = false, openSonicPlayer = true) },
+            onPlayNext = { viewModel.playNextInQueue(item) },
+            onAddToQueue = { viewModel.addToQueue(item) },
             onToggleFavorite = { viewModel.toggleFavorite(item) },
             onAddToPlaylist = { playlistTargetItem = item },
             onConvertToAudio = { viewModel.convertVideoToAudio(item) },
+            onCutAudio = { cutTargetAudio = item },
             onToggleVault = {
                 if (item.isPrivate) viewModel.restoreFromVault(item)
                 else viewModel.moveToVault(item)
@@ -541,6 +629,43 @@ private fun PlayXoAppRoot(
             onRename = { newTitle -> viewModel.renameMedia(item, newTitle) },
             onShare = { viewModel.shareMedia(context, item) },
             onDelete = { viewModel.deleteMedia(item) }
+        )
+    }
+
+    cutTargetAudio?.let { track ->
+        val totalMs = track.durationMs.takeIf { it > 2000L } ?: 30_000L
+        var range by remember(track.id, totalMs) { mutableStateOf(0f..minOf(totalMs.toFloat(), 30_000f)) }
+        AlertDialog(
+            onDismissRequest = { cutTargetAudio = null },
+            containerColor = ObsidianCard,
+            title = { Text(strings.cutAudio, color = TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(track.title, style = MaterialTheme.typography.titleSmall, color = ElectricCyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    RangeSlider(
+                        value = range,
+                        onValueChange = { range = it },
+                        valueRange = 0f..totalMs.toFloat(),
+                        colors = SliderDefaults.colors(thumbColor = LuminousMint, activeTrackColor = LuminousMint)
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(Formatters.formatDuration(range.start.toLong()), fontFamily = JetBrainsMonoFontFamily, color = TextPrimary, fontSize = 12.sp)
+                        Text(Formatters.formatDuration(range.endInclusive.toLong()), fontFamily = JetBrainsMonoFontFamily, color = TextPrimary, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.trimAudioTrack(track, range.start.toLong(), range.endInclusive.toLong())
+                        cutTargetAudio = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = LuminousMint, contentColor = ObsidianBg)
+                ) { Text("Save Clip", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { cutTargetAudio = null }) { Text("Cancel", color = TextSecondary) }
+            }
         )
     }
 
@@ -566,7 +691,13 @@ private fun PlayXoAppRoot(
             allMedia = allPublicMedia,
             strings = strings,
             onDismiss = { viewModel.setShowSearchSheet(false) },
-            onPlay = { viewModel.playMedia(it) }
+            onPlay = { item ->
+                viewModel.playMedia(
+                    item = item,
+                    openFullVideo = item.isVideoLike,
+                    openSonicPlayer = item.isAudioLike
+                )
+            }
         )
     }
 }

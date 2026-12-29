@@ -454,9 +454,11 @@ fun PlayXoMiniPlayerBar(
                             showBadges = false
                         )
                     } else {
-                        AnimatedEqualizerBars(
+                        AlbumArtBox(
+                            item = item,
                             isPlaying = state.isPlaying,
-                            modifier = Modifier.size(width = 24.dp, height = 20.dp)
+                            modifier = Modifier.fillMaxSize(),
+                            cornerRadius = 12.dp
                         )
                     }
                 }
@@ -541,9 +543,12 @@ fun MediaActionBottomSheet(
     onDismiss: () -> Unit,
     onPlay: () -> Unit,
     onPlayAsAudio: () -> Unit,
+    onPlayNext: () -> Unit = {},
+    onAddToQueue: () -> Unit = {},
     onToggleFavorite: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onConvertToAudio: () -> Unit,
+    onCutAudio: () -> Unit = {},
     onToggleVault: () -> Unit,
     onRename: (String) -> Unit,
     onShare: () -> Unit,
@@ -567,12 +572,21 @@ fun MediaActionBottomSheet(
                 .padding(bottom = 28.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                VideoThumbnailBox(
-                    item = item,
-                    modifier = Modifier.size(width = 68.dp, height = 48.dp),
-                    cornerRadius = 10.dp,
-                    showBadges = false
-                )
+                if (item.isAudioLike) {
+                    AlbumArtBox(
+                        item = item,
+                        isPlaying = false,
+                        modifier = Modifier.size(52.dp),
+                        cornerRadius = 12.dp
+                    )
+                } else {
+                    VideoThumbnailBox(
+                        item = item,
+                        modifier = Modifier.size(width = 68.dp, height = 48.dp),
+                        cornerRadius = 10.dp,
+                        showBadges = false
+                    )
+                }
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -595,6 +609,14 @@ fun MediaActionBottomSheet(
             Spacer(Modifier.height(8.dp))
 
             SheetActionRow(Icons.Rounded.PlayArrow, "Play now", ElectricCyan) { onDismiss(); onPlay() }
+            if (item.isAudioLike) {
+                SheetActionRow(Icons.Rounded.SkipNext, "Play next in queue", LuminousMint) {
+                    onDismiss(); onPlayNext()
+                }
+                SheetActionRow(Icons.Outlined.PlaylistAdd, "Add to Up Next queue", TextPrimary) {
+                    onDismiss(); onAddToQueue()
+                }
+            }
             if (item.isVideoLike) {
                 SheetActionRow(Icons.Rounded.Headphones, "Play as background audio", TextPrimary) {
                     onDismiss(); onPlayAsAudio()
@@ -609,6 +631,11 @@ fun MediaActionBottomSheet(
             if (!item.isPrivate) {
                 SheetActionRow(Icons.Outlined.PlaylistAdd, "Add to playlist", TextPrimary) {
                     onDismiss(); onAddToPlaylist()
+                }
+            }
+            if (item.isAudioLike && !item.isPrivate) {
+                SheetActionRow(Icons.Rounded.GraphicEq, "Cut / Ringtone clip", LuminousMint) {
+                    onDismiss(); onCutAudio()
                 }
             }
             if (item.isVideoLike && item.mediaType != MediaType.STREAM && !item.isPrivate) {
@@ -987,10 +1014,75 @@ fun playXoTextFieldColors() = OutlinedTextFieldDefaults.colors(
 )
 
 @Composable
+fun AlbumArtBox(
+    item: MediaItemEntity,
+    isPlaying: Boolean,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 12.dp
+) {
+    val context = LocalContext.current
+    var artFile by remember(item.id, item.uriString) { mutableStateOf<File?>(null) }
+
+    LaunchedEffect(item.id, item.uriString) {
+        if (item.isAudioLike) {
+            artFile = MediaMetaHelper.getOrCreateAlbumArt(context, item.id, item.uriString)
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(
+                if (item.isConverted) LuminousMint.copy(alpha = 0.16f)
+                else PulseCoral.copy(alpha = 0.16f)
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        if (artFile != null) {
+            AsyncImage(
+                model = artFile,
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (isPlaying) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(ObsidianBg.copy(alpha = 0.45f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AnimatedEqualizerBars(isPlaying = true, modifier = Modifier.size(20.dp))
+                }
+            }
+        } else if (isPlaying) {
+            AnimatedEqualizerBars(isPlaying = true, modifier = Modifier.size(22.dp))
+        } else {
+            Icon(
+                imageVector = if (item.isConverted) Icons.Rounded.GraphicEq else Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = if (item.isConverted) LuminousMint else PulseCoral,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}
+
+@Composable
 fun PlayXoRotatingVinyl(
     isPlaying: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    currentItem: MediaItemEntity? = null
 ) {
+    val context = LocalContext.current
+    var artFile by remember(currentItem?.id, currentItem?.uriString) { mutableStateOf<File?>(null) }
+
+    LaunchedEffect(currentItem?.id, currentItem?.uriString) {
+        artFile = if (currentItem != null && currentItem.isAudioLike) {
+            MediaMetaHelper.getOrCreateAlbumArt(context, currentItem.id, currentItem.uriString)
+        } else null
+    }
+
     val transition = rememberInfiniteTransition(label = "vinyl_spin")
     val angle by transition.animateFloat(
         initialValue = 0f,
@@ -1010,15 +1102,21 @@ fun PlayXoRotatingVinyl(
             rotate(if (isPlaying) angle else 0f) {
                 drawCircle(
                     brush = Brush.sweepGradient(
-                        listOf(ElectricCyan.copy(alpha = 0.55f), Color.Transparent, PulseCoral.copy(alpha = 0.55f), Color.Transparent, ElectricCyan.copy(alpha = 0.55f))
+                        listOf(
+                            ElectricCyan.copy(alpha = 0.72f),
+                            Color.Transparent,
+                            PulseCoral.copy(alpha = 0.72f),
+                            Color.Transparent,
+                            ElectricCyan.copy(alpha = 0.72f)
+                        )
                     ),
                     radius = size.minDimension / 2f
                 )
             }
         }
         AsyncImage(
-            model = R.drawable.img_music_vinyl_1798458409357,
-            contentDescription = "Music artwork",
+            model = artFile ?: R.drawable.img_music_vinyl_1798458409357,
+            contentDescription = currentItem?.title ?: "Music artwork",
             placeholder = previewPainter,
             error = previewPainter,
             contentScale = ContentScale.Crop,

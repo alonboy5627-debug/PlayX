@@ -48,6 +48,15 @@ interface PlayXoDao {
     @Query("UPDATE media_items SET lastPositionMs = :positionMs, lastPlayedAt = :playedAt WHERE id = :id")
     suspend fun updatePlaybackProgress(id: Long, positionMs: Long, playedAt: Long)
 
+    @Query("UPDATE media_items SET playCount = playCount + 1, lastPlayedAt = :playedAt WHERE id = :id")
+    suspend fun incrementPlayCount(id: Long, playedAt: Long)
+
+    @Query("DELETE FROM media_items WHERE id IN (:ids)")
+    suspend fun deleteMediaByIds(ids: List<Long>)
+
+    @Query("SELECT * FROM media_items")
+    suspend fun getAllMediaSnapshot(): List<MediaItemEntity>
+
     @Query("UPDATE media_items SET lastPositionMs = 0, lastPlayedAt = 0")
     suspend fun clearAllHistory()
 

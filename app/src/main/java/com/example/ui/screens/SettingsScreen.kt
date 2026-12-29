@@ -24,6 +24,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LockReset
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -38,6 +40,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.Formatters
@@ -57,6 +61,7 @@ import com.example.ui.components.playXoTextFieldColors
 import com.example.ui.i18n.PlayXoStrings
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.LuminousMint
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianElevated
@@ -76,14 +81,20 @@ fun SettingsScreen(
     onLanguageChange: (String) -> Unit,
     onSpeedChange: (Float) -> Unit,
     onAutoResumeChange: (Boolean) -> Unit,
+    onCrossfadeChange: (Int) -> Unit = {},
+    onHideShortAudioChange: (Boolean) -> Unit = {},
     onClearHistory: () -> Unit,
     onClearCache: () -> Unit,
+    onVerifyCurrentPin: suspend (String) -> Boolean = { true },
     onResetPin: suspend (String) -> Unit
 ) {
     BackHandler(onBack = onBack)
     val scope = rememberCoroutineScope()
     var showPinDialog by remember { mutableStateOf(false) }
+    var currentPin by remember { mutableStateOf("") }
     var newPin by remember { mutableStateOf("") }
+    var pinError by remember { mutableStateOf<String?>(null) }
+    var showConfirmClearHistory by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -127,6 +138,7 @@ fun SettingsScreen(
                                     color = if (selected) ElectricCyan else ObsidianElevated,
                                     border = BorderStroke(1.dp, if (selected) ElectricCyan else ObsidianOutline),
                                     modifier = Modifier
+                                        .minimumInteractiveComponentSize()
                                         .clip(RoundedCornerShape(50))
                                         .clickable { onLanguageChange(code) }
                                 ) {
@@ -144,17 +156,20 @@ fun SettingsScreen(
                 }
             }
 
-            // Default speed
+            // Default Video speed (clearly labeled so users know music uses Vibe Mode speed!)
             item {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = ObsidianCard,
                     border = BorderStroke(1.dp, ObsidianOutline)
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Icon(Icons.Rounded.Speed, contentDescription = null, tint = ElectricCyan)
-                            Text(strings.defaultSpeed, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                            Column {
+                                Text(strings.speedVideoOnly, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                                Text(strings.speedVideoOnlyDesc, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            }
                         }
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)) { spd ->
@@ -163,6 +178,7 @@ fun SettingsScreen(
                                     shape = RoundedCornerShape(50),
                                     color = if (active) ElectricCyan else ObsidianElevated,
                                     modifier = Modifier
+                                        .minimumInteractiveComponentSize()
                                         .clip(RoundedCornerShape(50))
                                         .clickable { onSpeedChange(spd) }
                                 ) {
@@ -177,6 +193,73 @@ fun SettingsScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Music Crossfade selector
+            item {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = ObsidianCard,
+                    border = BorderStroke(1.dp, ObsidianOutline)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = PulseCoral)
+                            Column {
+                                Text(strings.crossfade, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                                Text(strings.crossfadeDesc, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            }
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(listOf(0, 2, 4, 6)) { sec ->
+                                val active = prefs.crossfadeSeconds == sec
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (active) PulseCoral else ObsidianElevated,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable { onCrossfadeChange(sec) }
+                                ) {
+                                    Text(
+                                        if (sec == 0) "Off" else "${sec}s",
+                                        color = TextPrimary,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Hide Short Audio Clips (<15s) toggle
+            item {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = ObsidianCard,
+                    border = BorderStroke(1.dp, ObsidianOutline)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.FilterList, contentDescription = null, tint = LuminousMint)
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(strings.hideShortClips, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                            Text(strings.hideShortClipsDesc, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        }
+                        Switch(
+                            checked = prefs.hideShortAudio,
+                            onCheckedChange = onHideShortAudioChange,
+                            colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = LuminousMint)
+                        )
                     }
                 }
             }
@@ -212,16 +295,19 @@ fun SettingsScreen(
             // Actions
             item {
                 SettingsRowItem(Icons.Rounded.LockReset, strings.changePin, "Update your 4-digit private vault PIN") {
+                    currentPin = ""
+                    newPin = ""
+                    pinError = null
                     showPinDialog = true
                 }
             }
             item {
                 SettingsRowItem(Icons.Rounded.DeleteSweep, strings.clearHistory, "Reset watch positions & continue list") {
-                    onClearHistory()
+                    showConfirmClearHistory = true
                 }
             }
             item {
-                SettingsRowItem(Icons.Rounded.CleaningServices, "Clear Thumbnail Cache", "Free up cached video preview frames") {
+                SettingsRowItem(Icons.Rounded.CleaningServices, "Clear Thumbnail & Album Art Cache", "Free up cached video & music preview images") {
                     onClearCache()
                 }
             }
@@ -234,41 +320,85 @@ fun SettingsScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("PlayX Media Studio", style = MaterialTheme.typography.titleSmall, color = ElectricCyan)
-                    Text("v1.0 • Powered by Media3 ExoPlayer • Auto Media Scan", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                    Text("PlayX Sonic Studio", style = MaterialTheme.typography.titleSmall, color = ElectricCyan)
+                    Text("v1.1 • Media3 Session • Vibe Engine • Synced Lyrics", style = MaterialTheme.typography.labelSmall, color = TextMuted)
                 }
             }
         }
     }
 
+    if (showConfirmClearHistory) {
+        AlertDialog(
+            onDismissRequest = { showConfirmClearHistory = false },
+            containerColor = ObsidianElevated,
+            title = { Text(strings.confirmClearHistoryTitle, color = TextPrimary) },
+            text = { Text(strings.confirmClearHistoryBody, color = TextSecondary) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showConfirmClearHistory = false
+                    onClearHistory()
+                }) { Text("Clear", color = PulseCoral, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmClearHistory = false }) { Text("Cancel", color = TextSecondary) }
+            }
+        )
+    }
+
     if (showPinDialog) {
         AlertDialog(
-            onDismissRequest = { showPinDialog = false; newPin = "" },
+            onDismissRequest = { showPinDialog = false; currentPin = ""; newPin = ""; pinError = null },
             containerColor = ObsidianElevated,
             title = { Text(strings.changePin, color = TextPrimary) },
             text = {
-                OutlinedTextField(
-                    value = newPin,
-                    onValueChange = { if (it.length <= 4 && it.all { ch -> ch.isDigit() }) newPin = it },
-                    label = { Text("New 4-digit PIN") },
-                    singleLine = true,
-                    colors = playXoTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (prefs.hasVaultPin) {
+                        OutlinedTextField(
+                            value = currentPin,
+                            onValueChange = { if (it.length <= 4 && it.all { ch -> ch.isDigit() }) { currentPin = it; pinError = null } },
+                            label = { Text(strings.verifyCurrentPin) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            colors = playXoTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    OutlinedTextField(
+                        value = newPin,
+                        onValueChange = { if (it.length <= 4 && it.all { ch -> ch.isDigit() }) { newPin = it; pinError = null } },
+                        label = { Text("New 4-digit PIN") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        colors = playXoTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (pinError != null) {
+                        Text(pinError!!, color = PulseCoral, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
-                    enabled = newPin.length == 4,
+                    enabled = newPin.length == 4 && (!prefs.hasVaultPin || currentPin.length == 4),
                     onClick = {
-                        val pin = newPin
-                        showPinDialog = false
-                        newPin = ""
-                        scope.launch { onResetPin(pin) }
+                        val old = currentPin
+                        val next = newPin
+                        scope.launch {
+                            if (prefs.hasVaultPin && !onVerifyCurrentPin(old)) {
+                                pinError = strings.wrongPin
+                            } else {
+                                showPinDialog = false
+                                currentPin = ""
+                                newPin = ""
+                                pinError = null
+                                onResetPin(next)
+                            }
+                        }
                     }
-                ) { Text("Save PIN", color = ElectricCyan) }
+                ) { Text("Save PIN", color = ElectricCyan, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
-                TextButton(onClick = { showPinDialog = false; newPin = "" }) { Text("Cancel", color = PulseCoral) }
+                TextButton(onClick = { showPinDialog = false; currentPin = ""; newPin = ""; pinError = null }) { Text("Cancel", color = PulseCoral) }
             }
         )
     }

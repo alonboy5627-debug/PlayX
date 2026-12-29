@@ -141,6 +141,9 @@ class PlayXoRepository(
         seenVideos += dirV
         seenAudio += dirA
 
+        // Clean up deleted local file:// entries and deduplicate any overlapping MediaStore/file:// rows
+        cleanupMissingAndDuplicates()
+
         MediaScanResult(
             addedVideos = addedVideos,
             addedAudio = addedAudio,
@@ -148,6 +151,47 @@ class PlayXoRepository(
             totalAudioFound = seenAudio,
             errorNote = if (addedVideos == 0 && addedAudio == 0 && seenVideos == 0 && seenAudio == 0) firstError else null
         )
+    }
+
+    suspend fun cleanupMissingAndDuplicates(): Int = withContext(Dispatchers.IO) {
+        val all = dao.getAllMediaSnapshot()
+        val toDelete = mutableListOf<Long>()
+
+        // 1. Remove dead file:// entries (never delete private vault or streams)
+        val alive = mutableListOf<MediaItemEntity>()
+        for (item in all) {
+            if (!item.isPrivate && item.uriString.startsWith("file://")) {
+                val path = Uri.parse(item.uriString).path.orEmpty()
+                if (path.isNotBlank() && !File(path).exists()) {
+                    toDelete.add(item.id)
+                    continue
+                }
+            }
+            alive.add(item)
+        }
+
+        // 2. Deduplicate public non-stream entries sharing exact (mediaType, lowerTitle, sizeBytes > 0)
+        val groups = alive
+            .filter { !it.isPrivate && it.mediaType != MediaType.STREAM && it.sizeBytes > 0L }
+            .groupBy { Triple(it.mediaType, it.title.trim().lowercase(), it.sizeBytes) }
+
+        for ((_, items) in groups) {
+            if (items.size <= 1) continue
+            // Keep the best row: favor content:// URI, favorite status, highest playCount, and newest progress
+            val sorted = items.sortedWith(
+                compareByDescending<MediaItemEntity> { it.isFavorite }
+                    .thenByDescending { it.playCount }
+                    .thenByDescending { it.lastPlayedAt }
+                    .thenByDescending { it.uriString.startsWith("content://") }
+                    .thenByDescending { it.durationMs }
+            )
+            sorted.drop(1).forEach { toDelete.add(it.id) }
+        }
+
+        if (toDelete.isNotEmpty()) {
+            dao.deleteMediaByIds(toDelete.distinct())
+        }
+        toDelete.distinct().size
     }
 
     private suspend fun scanVideoCollection(collection: Uri): Triple<Int, Int, String?> {
@@ -237,6 +281,12 @@ class PlayXoRepository(
     private suspend fun scanAudioCollection(collection: Uri): Triple<Int, Int, String?> {
         var added = 0
         var seen = 0
+        val bucketColName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Audio.Media.BUCKET_DISPLAY_NAME
+        } else {
+            @Suppress("DEPRECATION")
+            MediaStore.Audio.Media.DATA
+        }
         val fullProjection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.TITLE,
@@ -246,6 +296,7 @@ class PlayXoRepository(
             MediaStore.Audio.Media.SIZE,
             MediaStore.Audio.Media.MIME_TYPE,
             MediaStore.Audio.Media.ALBUM,
+            bucketColName,
             MediaStore.Audio.Media.DATE_ADDED
         )
         val minimalProjection = arrayOf(
@@ -276,10 +327,11 @@ class PlayXoRepository(
             val sizeCol = c.getColumnIndex(MediaStore.Audio.Media.SIZE)
             val mimeCol = c.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
             val albumCol = c.getColumnIndex(MediaStore.Audio.Media.ALBUM)
+            val bucketCol = c.getColumnIndex(bucketColName)
             val dateCol = c.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
 
             var count = 0
-            while (c.moveToNext() && count < 600 && idCol >= 0) {
+            while (c.moveToNext() && count < 800 && idCol >= 0) {
                 count++
                 val dur = if (durCol >= 0) c.getLong(durCol) else 0L
                 if (dur in 1L..999L) continue // skip tiny <1s system clicks only
@@ -296,18 +348,25 @@ class PlayXoRepository(
                 val artist = if (artistCol >= 0) c.getString(artistCol).orEmpty().takeUnless { it == "<unknown>" }.orEmpty() else ""
                 val size = if (sizeCol >= 0) c.getLong(sizeCol) else 0L
                 val mime = if (mimeCol >= 0) c.getString(mimeCol).orEmpty().ifBlank { "audio/mpeg" } else "audio/mpeg"
-                val album = if (albumCol >= 0) c.getString(albumCol).orEmpty().takeUnless { it == "<unknown>" }.orEmpty().ifBlank { "Music" } else "Music"
+                val album = if (albumCol >= 0) c.getString(albumCol).orEmpty().takeUnless { it == "<unknown>" }.orEmpty() else ""
+                val rawBucket = if (bucketCol >= 0) c.getString(bucketCol).orEmpty() else ""
+                val folder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    rawBucket.ifBlank { album.ifBlank { "Music" } }
+                } else {
+                    File(rawBucket).parentFile?.name?.ifBlank { "Music" } ?: album.ifBlank { "Music" }
+                }
                 val dateAdded = if (dateCol >= 0) c.getLong(dateCol) * 1000L else System.currentTimeMillis()
 
                 val entity = MediaItemEntity(
                     title = title,
                     uriString = uriStr,
                     mediaType = MediaType.AUDIO,
-                    folderName = album,
+                    folderName = folder,
                     durationMs = dur,
                     sizeBytes = size,
                     mimeType = mime,
                     artist = artist.ifBlank { "Local Audio" },
+                    album = album.ifBlank { "Singles" },
                     dateAdded = if (dateAdded > 0L) dateAdded else System.currentTimeMillis()
                 )
                 if (dao.insertMedia(entity) > 0L) added++
@@ -819,5 +878,55 @@ class PlayXoRepository(
     suspend fun readSubtitleText(uri: Uri): List<SubtitleCue> = withContext(Dispatchers.IO) {
         val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
         SrtSubtitleParser.parse(text)
+    }
+
+    suspend fun incrementPlayCount(id: Long) {
+        dao.incrementPlayCount(id, System.currentTimeMillis())
+    }
+
+    suspend fun loadLyricsForItem(item: MediaItemEntity): String {
+        return LyricsStorage.load(context, item.id, item.uriString)
+    }
+
+    suspend fun saveLyricsForItem(mediaId: Long, rawText: String) {
+        LyricsStorage.save(context, mediaId, rawText)
+    }
+
+    suspend fun readLyricsFile(uri: Uri): String = withContext(Dispatchers.IO) {
+        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+    }
+
+    suspend fun trimAudioTrack(
+        item: MediaItemEntity,
+        startMs: Long,
+        endMs: Long,
+        onProgress: (Float) -> Unit
+    ): Result<MediaItemEntity> = withContext(Dispatchers.IO) {
+        val result = AudioTrimmer.trimAudio(
+            context = context,
+            sourceUri = Uri.parse(item.uriString),
+            baseTitle = item.title,
+            startMs = startMs,
+            endMs = endMs,
+            onProgress = onProgress
+        )
+        result.mapCatching { outFile ->
+            val outUri = Uri.fromFile(outFile)
+            val meta = MediaMetaHelper.extractMetadata(context, outUri, "${item.title}_clip.m4a")
+            val entity = MediaItemEntity(
+                title = "${item.title} (Clip)",
+                uriString = outUri.toString(),
+                mediaType = MediaType.AUDIO,
+                folderName = "Music Clips",
+                durationMs = if (meta.durationMs > 0L) meta.durationMs else (endMs - startMs),
+                sizeBytes = outFile.length(),
+                mimeType = "audio/mp4",
+                artist = item.artist.ifBlank { "PlayX Cutter" },
+                album = item.album.ifBlank { "Ringtones & Clips" },
+                isConverted = true
+            )
+            val id = dao.insertMedia(entity)
+            entity.copy(id = id)
+        }
     }
 }
